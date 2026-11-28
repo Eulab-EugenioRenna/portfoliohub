@@ -3,7 +3,6 @@ import argon2 from 'argon2';
 import { AuthService } from './auth.service';
 import { SessionEntity } from './entities/session.entity';
 import { UserEntity } from './entities/user.entity';
-import { AuthTokenEntity } from './entities/auth-token.entity';
 
 // Stateful repository doubles exercise the public auth methods and transaction rollback.
 function fixture(plan = 'free') {
@@ -72,15 +71,26 @@ function fixture(plan = 'free') {
           ? { findOneByOrFail: async () => user, save: async (v: any) => v }
           : tokenRepo,
   };
+  const failures = { serialization: 0, attempts: 0, onFail: undefined as (() => void) | undefined };
   const database = {
     transaction: async (_: string, action: any) => {
+      failures.attempts += 1;
       const snapshot = structuredClone({ sessions, tokens, user });
       try {
-        return await action(manager);
+        const result = await action(manager);
+        if (failures.serialization > 0) {
+          failures.serialization -= 1;
+          // Il commit perde contro l'accesso concorrente: la transazione viene annullata.
+          throw Object.assign(new Error('could not serialize access'), {
+            driverError: { code: '40001' },
+          });
+        }
+        return result;
       } catch (e) {
         sessions = snapshot.sessions;
         tokens = snapshot.tokens;
         Object.assign(user, snapshot.user);
+        if ((e as any)?.driverError?.code === '40001') failures.onFail?.();
         throw e;
       }
     },
@@ -102,6 +112,7 @@ function fixture(plan = 'free') {
   );
   return {
     service,
+    failures,
     sessions: () => sessions,
     token: (purpose: string) => {
       const raw = 'a'.repeat(43);
@@ -198,4 +209,47 @@ describe('multi-device sessions', () => {
       await expect(consume()).rejects.toMatchObject({ status: 400 });
     },
   );
+  it('retries once on Postgres 40001 for login instead of returning 500', async () => {
+    const f = fixture();
+    f.failures.serialization = 1;
+    await expect(login(f)).resolves.toMatchObject({ principal: { userId: 'user-1' } });
+    expect(f.failures.attempts).toBe(2);
+    expect(f.sessions()).toHaveLength(1);
+  });
+  it('two simultaneous logins at the limit: 40001 is retried and the loser gets 409, never 500', async () => {
+    const f = fixture();
+    await login(f);
+    f.failures.serialization = 1;
+    // Mentre il nostro commit fallisce, l'accesso concorrente prende l'ultimo posto.
+    f.failures.onFail = () => {
+      f.sessions().push({
+        id: 'concurrent',
+        userId: 'user-1',
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + 60000),
+        lastSeenAt: new Date(),
+      });
+    };
+    await expect(login(f)).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'SESSION_LIMIT_REACHED', limit: 2 },
+    });
+    expect(f.failures.attempts).toBe(3);
+    expect(f.sessions()).toHaveLength(2);
+  });
+  it('retries consumeToken once on 40001 and consumes the token a single time', async () => {
+    const f = fixture();
+    const token = f.token('magic-login');
+    f.failures.serialization = 1;
+    await expect(f.service.consumeMagicLink({ token } as never, {})).resolves.toBeDefined();
+    expect(f.failures.attempts).toBe(2);
+    expect(f.consumed()).toBeInstanceOf(Date);
+    expect(f.sessions()).toHaveLength(1);
+  });
+  it('does not retry twice: a second 40001 is propagated', async () => {
+    const f = fixture();
+    f.failures.serialization = 2;
+    await expect(login(f)).rejects.toMatchObject({ driverError: { code: '40001' } });
+    expect(f.failures.attempts).toBe(2);
+  });
 });

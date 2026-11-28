@@ -272,9 +272,7 @@ export class AuthService {
     manager?: EntityManager,
   ): Promise<SessionIssue> {
     if (!manager) {
-      return this.database.transaction('SERIALIZABLE', (own) =>
-        this.issueSession(user, request, revokeSessionId, own),
-      );
+      return this.serializable((own) => this.issueSession(user, request, revokeSessionId, own));
     }
     const token = randomBytes(32).toString('base64url');
     const csrfToken = randomBytes(24).toString('base64url');
@@ -382,7 +380,7 @@ export class AuthService {
     purpose: AuthTokenEntity['purpose'],
     action: (token: AuthTokenEntity, manager: EntityManager) => Promise<T>,
   ): Promise<T> {
-    return this.database.transaction('SERIALIZABLE', async (manager) => {
+    return this.serializable(async (manager) => {
       const repository = manager.getRepository(AuthTokenEntity);
       const entity = await repository
         .createQueryBuilder('token')
@@ -399,6 +397,17 @@ export class AuthService {
       await repository.save(entity);
       return result;
     });
+  }
+
+  // Write skew in SERIALIZABLE (Postgres 40001): la transazione va rieseguita da capo, una sola volta.
+  // Al secondo giro il concorrente ha già committato e vede il limite (409), non un 500.
+  private async serializable<T>(action: (manager: EntityManager) => Promise<T>): Promise<T> {
+    try {
+      return await this.database.transaction('SERIALIZABLE', action);
+    } catch (error) {
+      if (!isSerializationFailure(error)) throw error;
+      return this.database.transaction('SERIALIZABLE', action);
+    }
   }
 
   private hashPassword(password: string): Promise<string> {
@@ -430,4 +439,9 @@ export class AuthService {
     }
     return `${base}-${randomUUID().slice(0, 8)}`;
   }
+}
+
+function isSerializationFailure(error: unknown): boolean {
+  const e = error as { code?: string; driverError?: { code?: string } } | null;
+  return e?.code === '40001' || e?.driverError?.code === '40001';
 }
